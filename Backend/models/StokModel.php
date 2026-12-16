@@ -1,178 +1,278 @@
-
 <?php
-// backend/models/StokModel.php
-// CP-3: Pemotongan stok otomatis berbasis Bill of Materials.
-// Mencatat setiap pemakaian bahan ke tabel riwayat_stok.
-// Harus dipanggil di dalam transaksi yang sedang berjalan.
 
-function kurangiStokPesanan(PDO $pdo, int $idPesanan, ?int $aktorId = null): array
+function kurangiStokPesanan(PDO $pdo, int $id_pesanan): array
 {
-    // 1. Hitung kebutuhan bahan berdasarkan detail pesanan x bahan_layanan.
-    $stmt = $pdo->prepare('
-        SELECT
-            bl.bahan_baku_id,
-            bb.nama_bahan,
-            SUM(bl.jumlah_kebutuhan * dp.jumlah) AS dibutuhkan
-        FROM public.detail_pesanan dp
-        JOIN public.bahan_layanan bl
-            ON bl.layanan_id = dp.layanan_id
-        JOIN public.bahan_baku bb
-            ON bb.id = bl.bahan_baku_id
-        WHERE dp.pesanan_id = :id_pesanan
-        GROUP BY bl.bahan_baku_id, bb.nama_bahan
-        ORDER BY bl.bahan_baku_id
-    ');
-
-    $stmt->execute(['id_pesanan' => $idPesanan]);
-    $kebutuhan = $stmt->fetchAll();
-
-    // Layanan tanpa konfigurasi bahan tidak memotong stok.
-    if (!$kebutuhan) {
-        return [
-            'cukup' => true,
-            'bahan_kurang' => null,
-            'dipotong' => [],
-        ];
-    }
-
-    $bahanKurang = [];
-    $stokTerkunci = [];
-
-    // 2. Kunci baris stok dan periksa semua bahan terlebih dahulu.
-    $stmtStok = $pdo->prepare('
-        SELECT id, nama_bahan, stok
-        FROM public.bahan_baku
-        WHERE id = :id
-        FOR UPDATE
-    ');
-
-    foreach ($kebutuhan as $item) {
-        $stmtStok->execute([
-            'id' => $item['bahan_baku_id'],
-        ]);
-
-        $bahan = $stmtStok->fetch();
-
-        if (!$bahan) {
-            throw new RuntimeException(
-                'Data bahan baku tidak ditemukan.'
-            );
-        }
-
-        // Bandingkan dalam satuan terkecil (4 desimal).
-        $dibutuhkan = (int) round(
-            (float) $item['dibutuhkan'] * 10000
-        );
-
-        $stok = (int) round(
-            (float) $bahan['stok'] * 10000
-        );
-
-        if ($stok < $dibutuhkan) {
-            $bahanKurang[] = $bahan['nama_bahan'];
-        }
-
-        $stokTerkunci[] = [
-            'id' => (int) $bahan['id'],
-            'nama' => $bahan['nama_bahan'],
-            'dibutuhkan' => (float) $item['dibutuhkan'],
-            'stok_sebelum' => (float) $bahan['stok'],
-        ];
-    }
-
-    // 3. Jangan mengurangi stok jika ada bahan yang kurang.
-    if ($bahanKurang) {
+    if ($id_pesanan < 1) {
         return [
             'cukup' => false,
-            'bahan_kurang' => implode(', ', $bahanKurang),
-            'dipotong' => [],
+            'message' => 'ID pesanan tidak valid.'
         ];
     }
 
-    // 4. Ambil kode pesanan untuk keterangan riwayat.
-    $kode = $pdo->prepare('
-        SELECT kode_pesanan
-        FROM public.pesanan
-        WHERE id = :id
-    ');
+    if ($pdo->inTransaction()) {
+        return [
+            'cukup' => false,
+            'message' => 'Transaksi database sedang berjalan.'
+        ];
+    }
 
-    $kode->execute(['id' => $idPesanan]);
-    $kodePesanan = $kode->fetchColumn();
+    try {
+        $pdo->beginTransaction();
 
-    $keterangan = 'Pemakaian pesanan ' . $kodePesanan;
+        $stmtPesanan = $pdo->prepare("
+            SELECT id, stok_dipotong
+            FROM pesanan
+            WHERE id = :pesanan_id
+            FOR UPDATE
+        ");
 
-    // 5. Siapkan query pengurangan stok.
-    $update = $pdo->prepare('
-        UPDATE public.bahan_baku
-        SET stok = stok - :jumlah
-        WHERE id = :id
-        RETURNING stok
-    ');
-
-    // 6. Siapkan query pencatatan riwayat stok.
-    $riwayat = $pdo->prepare('
-        INSERT INTO public.riwayat_stok (
-            bahan_baku_id,
-            user_id,
-            pesanan_id,
-            jenis,
-            jumlah,
-            stok_sebelum,
-            stok_sesudah,
-            keterangan
-        )
-        VALUES (
-            :bahan_id,
-            :user_id,
-            :pesanan_id,
-            :jenis,
-            :jumlah,
-            :sebelum,
-            :sesudah,
-            :keterangan
-        )
-    ');
-
-    // 7. Kurangi stok dan catat riwayat untuk setiap bahan.
-    foreach ($stokTerkunci as $item) {
-        $update->execute([
-            'jumlah' => $item['dibutuhkan'],
-            'id' => $item['id'],
+        $stmtPesanan->execute([
+            ':pesanan_id' => $id_pesanan
         ]);
 
-        $stokSesudah = $update->fetchColumn();
+        $pesanan = $stmtPesanan->fetch(PDO::FETCH_ASSOC);
 
-        if ($stokSesudah === false) {
+        if (!$pesanan) {
+            $pdo->rollBack();
+
+            return [
+                'cukup' => false,
+                'message' => 'Pesanan tidak ditemukan.'
+            ];
+        }
+
+        $stokSudahDipotong = in_array(
+            strtolower((string) $pesanan['stok_dipotong']),
+            ['1', 't', 'true', 'yes', 'on'],
+            true
+        );
+
+        if ($stokSudahDipotong) {
+            $pdo->rollBack();
+
+            return [
+                'cukup' => false,
+                'message' => 'Stok pesanan ini sudah pernah dipotong.'
+            ];
+        }
+
+        $stmtDetail = $pdo->prepare("
+            SELECT COUNT(*)
+            FROM detail_pesanan
+            WHERE pesanan_id = :pesanan_id
+        ");
+
+        $stmtDetail->execute([
+            ':pesanan_id' => $id_pesanan
+        ]);
+
+        if ((int) $stmtDetail->fetchColumn() === 0) {
+            $pdo->rollBack();
+
+            return [
+                'cukup' => false,
+                'message' => 'Detail pesanan tidak ditemukan.'
+            ];
+        }
+
+        $stmtBOM = $pdo->prepare("
+            SELECT DISTINCT dp.layanan_id
+            FROM detail_pesanan dp
+            WHERE dp.pesanan_id = :pesanan_id
+            AND NOT EXISTS (
+                SELECT 1
+                FROM bahan_layanan bl
+                WHERE bl.layanan_id = dp.layanan_id
+            )
+        ");
+
+        $stmtBOM->execute([
+            ':pesanan_id' => $id_pesanan
+        ]);
+
+        $layananTanpaBOM = $stmtBOM->fetchAll(PDO::FETCH_COLUMN);
+
+        if (!empty($layananTanpaBOM)) {
+            $pdo->rollBack();
+
+            return [
+                'cukup' => false,
+                'message' => 'Layanan belum memiliki komposisi bahan baku.',
+                'layanan_tanpa_bom' => $layananTanpaBOM
+            ];
+        }
+
+        $sqlKebutuhan = "
+            SELECT
+                bl.bahan_baku_id,
+                bb.nama_bahan,
+                SUM(
+                    dp.jumlah::NUMERIC * bl.jumlah_kebutuhan
+                ) AS total_butuh
+            FROM detail_pesanan dp
+            JOIN bahan_layanan bl
+                ON dp.layanan_id = bl.layanan_id
+            JOIN bahan_baku bb
+                ON bl.bahan_baku_id = bb.id
+            WHERE dp.pesanan_id = :pesanan_id
+            GROUP BY
+                bl.bahan_baku_id,
+                bb.nama_bahan
+            ORDER BY bl.bahan_baku_id ASC
+        ";
+
+        $stmt = $pdo->prepare($sqlKebutuhan);
+
+        $stmt->execute([
+            ':pesanan_id' => $id_pesanan
+        ]);
+
+        $kebutuhanList = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        if (empty($kebutuhanList)) {
+            $pdo->rollBack();
+
+            return [
+                'cukup' => false,
+                'message' => 'Kebutuhan bahan baku tidak ditemukan.'
+            ];
+        }
+
+        $bahanKurang = [];
+        $bahanTerkunci = [];
+
+        foreach ($kebutuhanList as $item) {
+            $stmtStok = $pdo->prepare("
+                SELECT
+                    id,
+                    nama_bahan,
+                    stok,
+                    reorder_point,
+                    CASE
+                        WHEN stok >= CAST(:total_butuh AS NUMERIC)
+                            THEN 1
+                        ELSE 0
+                    END AS cukup
+                FROM bahan_baku
+                WHERE id = :bahan_baku_id
+                FOR UPDATE
+            ");
+
+            $stmtStok->execute([
+                ':total_butuh' => $item['total_butuh'],
+                ':bahan_baku_id' => $item['bahan_baku_id']
+            ]);
+
+            $stok = $stmtStok->fetch(PDO::FETCH_ASSOC);
+
+            if (!$stok) {
+                throw new RuntimeException(
+                    'Data bahan baku tidak ditemukan.'
+                );
+            }
+
+            if ((int) $stok['cukup'] !== 1) {
+                $bahanKurang[] = [
+                    'nama_bahan' => $stok['nama_bahan'],
+                    'stok_tersedia' => $stok['stok'],
+                    'total_dibutuhkan' => $item['total_butuh']
+                ];
+            } else {
+                $bahanTerkunci[] = [
+                    'id' => $stok['id'],
+                    'nama_bahan' => $stok['nama_bahan'],
+                    'total_butuh' => $item['total_butuh']
+                ];
+            }
+        }
+
+        if (!empty($bahanKurang)) {
+            $pdo->rollBack();
+
+            return [
+                'cukup' => false,
+                'message' => 'Stok bahan baku tidak mencukupi.',
+                'bahan_kurang' => $bahanKurang
+            ];
+        }
+
+        $sqlUpdate = "
+            UPDATE bahan_baku
+            SET
+                stok = stok - CAST(:jumlah_update AS NUMERIC),
+                status = CASE
+                    WHEN stok - CAST(:jumlah_status AS NUMERIC) <= reorder_point
+                        THEN 'Kritis'
+                    ELSE 'Aman'
+                END
+            WHERE id = :bahan_baku_id
+            AND stok >= CAST(:jumlah_cek AS NUMERIC)
+            RETURNING
+                id,
+                nama_bahan,
+                stok,
+                reorder_point,
+                status
+        ";
+
+        $updateStmt = $pdo->prepare($sqlUpdate);
+
+        $hasilPengurangan = [];
+
+        foreach ($bahanTerkunci as $item) {
+            $updateStmt->execute([
+                ':jumlah_update' => $item['total_butuh'],
+                ':jumlah_status' => $item['total_butuh'],
+                ':bahan_baku_id' => $item['id'],
+                ':jumlah_cek' => $item['total_butuh']
+            ]);
+
+            $hasil = $updateStmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$hasil) {
+                throw new RuntimeException(
+                    'Pengurangan stok bahan baku gagal.'
+                );
+            }
+
+            $hasilPengurangan[] = $hasil;
+        }
+
+        $stmtTandai = $pdo->prepare("
+            UPDATE pesanan
+            SET stok_dipotong = TRUE
+            WHERE id = :pesanan_id
+            AND stok_dipotong = FALSE
+        ");
+
+        $stmtTandai->execute([
+            ':pesanan_id' => $id_pesanan
+        ]);
+
+        if ($stmtTandai->rowCount() !== 1) {
             throw new RuntimeException(
-                'Gagal memperbarui stok bahan ' . $item['nama']
+                'Status pemotongan stok gagal disimpan.'
             );
         }
 
-        $stokSebelum = $item['stok_sebelum'];
-        $jumlahKeluar = (float) $item['dibutuhkan'];
+        $pdo->commit();
 
-        $riwayat->execute([
-            'bahan_id' => $item['id'],
-            'user_id' => $aktorId,
-            'pesanan_id' => $idPesanan,
-            'jenis' => 'keluar',
-            'jumlah' => -$jumlahKeluar,
-            'sebelum' => $stokSebelum,
-            'sesudah' => (float) $stokSesudah,
-            'keterangan' => $keterangan,
-        ]);
+        return [
+            'cukup' => true,
+            'message' => 'Stok bahan baku berhasil dikurangi.',
+            'data' => $hasilPengurangan
+        ];
+
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        error_log('kurangiStokPesanan gagal: ' . $e->getMessage());
+
+        return [
+            'cukup' => false,
+            'message' => 'Terjadi kesalahan saat memproses pengurangan stok.'
+        ];
     }
-
-    // 8. Kembalikan konteks transaksi.
-    // set_konteks($pdo, [
-    //     'jenis_stok' => null,
-    //     'pesanan_id' => null,
-    //     'keterangan_stok' => null,
-    // ]);
-
-    return [
-        'cukup' => true,
-        'bahan_kurang' => null,
-        'dipotong' => $stokTerkunci,
-    ];
 }
